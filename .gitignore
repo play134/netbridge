@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.log
+test/nettest
+test/nettest.exe
+test/*.txt
+tools/instA/
+tools/instB/

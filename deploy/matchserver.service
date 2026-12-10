@@ -1,0 +1,19 @@
+# systemd: copie para /etc/systemd/system/matchserver.service, ajuste o caminho e rode
+#   sudo systemctl daemon-reload && sudo systemctl enable --now matchserver
+[Unit]
+Description=netbridge matchserver (pareamento e relay de PS1 link cable)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=matchserver
+ExecStart=/usr/bin/python3 /opt/netbridge/matchserver.py --bind [::]:51134
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
