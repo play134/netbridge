@@ -110,6 +110,11 @@ PACE_GAMES = ("thps",)
 # frames, which the games can take for a lost link
 FINE_BAUDS = (115200, 117647)
 TUNE_FRAMES = 120
+# games whose link layer (after DUKE-NET: 'D' seq data, 'A' next seq, 'B' boot id) the bridge helps
+# on the console's side, see LocalArq; on a serial port also the PS1's real rate and 8-byte steps
+# (its receive FIFO: a longer burst is lost if the game keeps interrupts off for 0.7 ms)
+ARQ_GAMES = ("thps",)
+ARQ_CHUNK, ARQ_GAP = 8, 0.002
 MAX_SERVER_DG = 1400
 
 SOF = b"\xA5\x5A"
@@ -592,8 +597,158 @@ class BaudTuner:
         self.good = self.bad = 0
 
 
+class LocalArq:
+    """Repeat frames the console did not take, from here, instead of waiting for the other
+    console to notice across the internet (a round trip and more, a visible stall in lockstep).
+
+    The console answers every good 'D' frame with 'A' <next seq wanted>, and drops everything after
+    a hole. We keep the last frames given to it; when one is not acknowledged in time, or a repeated
+    ack points at it, we write it and the ones after it again and hold the repeated ack back (two of
+    them make the other console resend its whole window). Frames and acks are never altered, and
+    when the frame wanted never got here the ack goes through, so the consoles' own recovery works
+    as before. The other bridge does not need to know."""
+    KEEP = 16                   # the drivers' window is 15
+    TRIES = 6
+
+    def __init__(self, bridge):
+        self.br = bridge
+        self.lock = threading.RLock()
+        self.ids = {}
+        self.srtt, self.var = 0.030, 0.010
+        self.back = 0               # doublings of the wait, after repeats without an answer
+        self.st = dict(sent=0, again=0, held=0, missing=0)
+        self.clear()
+        threading.Thread(target=self.timer, daemon=True).start()
+
+    def clear(self):
+        self.buf = collections.OrderedDict()    # seq -> [frame, time written, times written]
+        self.ack = None                         # the console's last ack
+        self.tries = 0
+        self.t_idle = time.monotonic()          # the last time bytes were still queued for it
+        self.let_ack = False
+
+    @staticmethod
+    def parse(fr):
+        f = hdlc_unstuff(fr)
+        if len(f) < 4 or crc16(f[:-2]) != (f[-2] << 8 | f[-1]):
+            return None, 0
+        return chr(f[0]), f[1]
+
+    def boot_id(self, side, v):
+        if self.ids.get(side, v) != v:          # a console restarted: both number from 0 again
+            self.clear()
+        self.ids[side] = v
+
+    def from_peer(self, fr):
+        """A frame for the console."""
+        with self.lock:
+            t, v = self.parse(fr)
+            if t == "B":
+                self.boot_id("peer", v)
+            elif t == "D":
+                if self.ack is not None and 0 < (self.ack - v) & 0xFF <= self.KEEP:
+                    self.let_ack = True         # it has this one: the peer may have missed the ack
+                else:
+                    self.store(v, fr)
+                self.st["sent"] += 1
+            self.br.to_console(fr)
+
+    def store(self, v, fr):
+        """Keep a frame for repeating. A frame of an older numbering must never stay: repeated
+        when its number comes round again, the console would take it as new data."""
+        old = self.buf.get(v)
+        if old is None or old[0] != fr:
+            # new here, so the peer sends all the later ones (again) after it
+            for q in [q for q in self.buf if old is not None or (q - v) & 0xFF < 0x80]:
+                del self.buf[q]
+        self.buf.pop(v, None)
+        if self.ack is None or (v - self.ack) & 0xFF < self.KEEP:
+            self.buf[v] = [fr, time.monotonic(), 1]
+        while len(self.buf) > self.KEEP:
+            self.buf.popitem(last=False)
+
+    def from_console(self, fr):
+        """A frame from the console. False = do not pass it on."""
+        with self.lock:
+            t, v = self.parse(fr)
+            if t == "B":
+                self.boot_id("console", v)
+            if t != "A":
+                return True
+            if self.ack is None or v != self.ack:
+                n = (v - self.ack) & 0xFF if self.ack is not None else 0
+                if self.ack is not None and n > self.KEEP:      # not a step forward: numbering restarted
+                    self.clear()
+                last = self.buf.get((v - 1) & 0xFF)
+                if last and last[2] == 1 and not self.tries:    # written once: a clean time sample
+                    d = min(max(time.monotonic() - last[1], 0.0), 0.2)
+                    self.var += (abs(d - self.srtt) - self.var) / 8
+                    self.srtt += (d - self.srtt) / 8
+                    self.back = 0
+                elif self.back:
+                    self.back -= 1
+                for q in [q for q in self.buf if (q - v) & 0xFF >= self.KEEP]:
+                    del self.buf[q]         # taken, or from before the numbering came round
+                self.ack, self.tries, self.let_ack = v, 0, False
+                return True
+            if self.let_ack:
+                self.let_ack = False
+                return True
+            if v in self.buf:
+                # the frame after the hole got there: repeat at once. Once repeated, only when an
+                # answer to that is due (each repeated frame the console has brings one of these)
+                e = self.buf[v]
+                if self.tries == 0 and e[2] == 1 or time.monotonic() - e[1] > self.wait() * (1 << min(self.tries, 3)):
+                    self.repeat()
+                self.st["held"] += 1
+                return False
+            if self.buf:                # later frames came but this one never did
+                self.st["missing"] += 1
+                return True
+            self.st["held"] += 1
+            return False
+
+    def wait(self):
+        """How long an answer may take, from the ones measured."""
+        return min(max(self.srtt + max(4 * self.var, 0.015), 0.030), 0.200)
+
+    def repeat(self):
+        """Write the frames from the console's ack on again."""
+        if self.tries >= self.TRIES:
+            return                      # it is not listening (loading): leave it to the consoles
+        self.tries += 1
+        now, q = time.monotonic(), self.ack
+        while q in self.buf:
+            e = self.buf[q]
+            e[1], e[2] = now, e[2] + 1
+            self.st["again"] += 1
+            self.br.to_console(e[0])
+            q = (q + 1) & 0xFF
+
+    def timer(self):
+        while self.br.running:
+            time.sleep(0.004)
+            with self.lock:
+                now = time.monotonic()
+                if self.br.console_backlog():
+                    self.t_idle = now
+                e = self.buf.get(self.ack) if self.ack is not None else None
+                if e is None:
+                    continue
+                if now - max(e[1], self.t_idle) > min(self.wait() * (1 << self.back), 0.250):
+                    self.back = min(self.back + 1, 3)
+                    self.repeat()
+
+    def report(self):
+        s = self.st
+        return " | console: %d frames, repeated here %d (%.1f%%), acks held %d, not received %d, answers in %.0f ms" % (
+            s["sent"], s["again"], 100.0 * s["again"] / max(1, s["sent"]), s["held"], s["missing"],
+            self.srtt * 1000)
+
+
 class Bridge:
     def __init__(self, args, link):
+        self.arq = None             # LocalArq, once the console names a game in ARQ_GAMES
         self.args = args
         self.link = link
         self.mode_known = not args.auto     # auto: framed or hdlc, from the console's bytes
@@ -925,6 +1080,31 @@ class Bridge:
                 heapq.heappop(self.q)
             self._sendto(dg)
 
+    # --- console side help (ARQ_GAMES)
+    def to_console(self, frame):
+        a = self.args
+        if a.sim_console_loss and self.rng.random() * 100 < a.sim_console_loss:
+            self.stats["console_lost"] = self.stats.get("console_lost", 0) + 1
+            return
+        self.link.write(frame)
+
+    def console_backlog(self):
+        return getattr(self.link, "pend_bytes", 0) or len(getattr(self.link, "pend", None) or b"")
+
+    def start_arq(self, fr):
+        if game_tag(fr, True) not in ARQ_GAMES:
+            return
+        if isinstance(self.link, SerialLink):
+            # the PS1's real rate: the tuner only sees errors from the console, not towards it. It
+            # still checks this rate, and goes back if the adapter cannot do it
+            if self.tuner and len(self.tuner.res) < 2 and self.link.baud == FINE_BAUDS[0]:
+                self.tuner = BaudTuner(self)
+                self.tuner.switch(FINE_BAUDS[1])
+            self.link.start_pace(ARQ_CHUNK, ARQ_GAP)
+            log("serial baud %d, %d bytes every %.0f ms" % (self.link.baud, ARQ_CHUNK, ARQ_GAP * 1000))
+        self.arq = LocalArq(self)
+        log("lost frames are repeated to the console from here")
+
     # --- serial -> UDP
     def auto_pace(self, fr, hdlc):
         """--pace auto on --tcp-connect: pace only the games that need it (by the game tag)."""
@@ -1011,9 +1191,12 @@ class Bridge:
                         if not self.hbuf:       # the tuner switched rate (input dropped)
                             break
                     self.check_tag(fr, True)
-                    self.send_hdlc(fr)
-                    self.stats["ser_frames"] += 1
                     del self.hbuf[:j + 1]
+                    if self.arq is None and self.args.local_arq:
+                        self.start_arq(fr)
+                    if self.arq is None or self.arq.from_console(fr):
+                        self.send_hdlc(fr)
+                    self.stats["ser_frames"] += 1
                 continue
             if self.args.raw:
                 self.send(K_RAW, data)
@@ -1094,7 +1277,10 @@ class Bridge:
                     self.nfs_sent[f] = now
                     if len(self.nfs_sent) > 512:
                         self.nfs_sent = {k: t for k, t in self.nfs_sent.items() if now - t < NFS_DEDUP}
-                self.link.write(f)
+                if self.arq:
+                    self.arq.from_peer(f)
+                else:
+                    self.to_console(f)
                 if self.dump:
                     self.dump_line("<P", f)
                 self.stats["ser_bytes_out"] += len(f)
@@ -1361,6 +1547,8 @@ class Bridge:
                 red += " | nfs duplicates dropped %d" % s["nfs_dup"]
             if getattr(self.link, "pace", False):
                 red += " | paced: backlog %d, dropped %d" % (self.link.pend_bytes, self.link.pace_drops)
+            if self.arq:
+                red += self.arq.report()
             log("ser frames %d (%s) | udp tx %d rx %d bad %d | sim-dropped %d | crc err %d junk %d%s"
                 % (s["ser_frames"], ",".join("%s:%d" % kv for kv in sorted(s["types"].items())),
                    s["udp_tx"], s["udp_rx"], s["udp_bad"], s["dropped"],
@@ -1448,6 +1636,10 @@ def main():
                          "cable's own rate (PCSX-Redux SIO1 drops a frame written at once). auto = "
                          "with --tcp-connect, only once the emulator's frames name a game in "
                          "PACE_GAMES (thps); other games keep whole-frame writes")
+    ap.add_argument("--no-local-arq", dest="local_arq", action="store_false",
+                    help="THPS: do not repeat lost frames to the console from this bridge")
+    ap.add_argument("--sim-console-loss", type=float, default=0, metavar="PCT",
+                    help="lose this %% of the frames written to the console")
     ap.add_argument("--sim-delay", type=float, default=0, metavar="MS", help="extra one-way delay")
     ap.add_argument("--sim-jitter", type=float, default=0, metavar="MS", help="random extra delay 0..MS")
     ap.add_argument("--sim-loss", type=float, default=0, metavar="PCT", help="drop this %% of datagrams")
