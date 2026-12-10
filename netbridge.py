@@ -84,8 +84,13 @@ RED_TAG = 0x01          # --redundancy body: tag sid:4 seq:4 count, then count x
 RED_MAX_BODY = 1200
 DESCENT_IDLE = 300      # Descent's link menus are silent until a player acts
 # The Need for Speed (libcomb at 19200): see nfs_items(). Towards the console the bytes go 8 at a
-# time (its receive unit), NFS_GAP apart; menu beacons are forwarded at most every NFS_BEACON_GAP
-NFS_GAP = 0.007         # the console re-arms its 8-byte read every ~5 ms (200 Hz handler)
+# time (its receive unit), spaced apart; menu beacons are forwarded at most every NFS_BEACON_GAP.
+# After each 8-byte read the game switches its receiver off (and lowers RTS/DTR) until it posts the
+# next read, usually within a few ms but at times a whole video frame later; what arrives meanwhile
+# is lost, so the spacing has to cover that frame. Measured on emulators fed at 19600 baud: 7 ms got
+# 20-40% of the frames through at the first try (links stalled or dropped), 17 ms + wire time 75%,
+# 22 ms + wire time 100%. That leaves ~310 bytes/s; a race takes ~275
+NFS_GAP = 0.022         # plus, on a serial port, the time 8 bytes take on the wire
 # the PS1 runs libcomb's "115200" at 117600 and "19200" at 19600 (libcomb divides 2073600 Hz, the
 # SIO clock is 2116800 Hz); 2% off is enough for the console to reject a good share of what it
 # receives. A USB adapter (FTDI) gets 117647 / 19608. The patched NFS image runs 115200; 19200 is
@@ -320,12 +325,13 @@ class SerialLink:
         self.name = port
         self.baud = baud
 
-    def start_pace(self, chunk, gap):
+    def start_pace(self, chunk, gap, limit=4096):
         """Write chunk bytes every gap seconds from a thread of its own (the console's UART FIFO
         holds 8 bytes; a game that reads only 8 at a time would lose a longer burst)."""
         if getattr(self, "pend", None) is not None:
             return
         self.pend = bytearray()
+        self.pend_max = limit
         self.cv = threading.Condition()
         self.chunk, self.gap = chunk, gap
 
@@ -353,8 +359,8 @@ class SerialLink:
         if getattr(self, "pend", None) is not None:
             with self.cv:
                 self.pend += data
-                if len(self.pend) > 4096:       # the console is not reading: keep the newest
-                    del self.pend[:len(self.pend) - 4096]
+                if len(self.pend) > self.pend_max:      # the console is not reading: keep the newest
+                    del self.pend[:len(self.pend) - self.pend_max]
                 self.cv.notify()
             return
         self.ser.write(data)
@@ -934,8 +940,9 @@ class Bridge:
             self.dump.write("%.3f %s %s" % (time.time(), tag, bytes(data).hex(" ")) + chr(10))
 
     def nfs_pace(self):
-        """NFS reads its port 8 bytes at a time: write to the console in 8-byte steps, NFS_GAP
-        apart (a real PS1 or a raw emulator; behind sio1pb --credit the adapter paces itself)."""
+        """NFS reads its port 8 bytes at a time and closes it in between: write to the console in
+        8-byte steps, see NFS_GAP (a real PS1 or a raw emulator; behind sio1pb --credit the
+        adapter paces itself)."""
         if isinstance(self.link, TcpLink) and self.link.srv is not None:
             return                  # --tcp-listen: sio1pb in front does the pacing
         if isinstance(self.link, SerialLink):
@@ -943,8 +950,12 @@ class Bridge:
                 if abs(self.link.baud - nominal) < nominal * 0.05 and self.link.baud != real:
                     self.link.set_baud(real)
                     log("NFS: serial baud %d (the PS1's real rate for %d)" % (real, nominal))
-        self.link.start_pace(8, NFS_GAP)
-        log("NFS: writes to the console 8 bytes every %.0f ms" % (NFS_GAP * 1000))
+            gap = NFS_GAP + 80.0 / self.link.baud       # 8 bytes, 10 bits each
+            self.link.start_pace(8, gap, 1024)
+        else:
+            gap = NFS_GAP
+            self.link.start_pace(8, gap)
+        log("NFS: writes to the console 8 bytes every %.0f ms" % (gap * 1000))
 
     def check_tag(self, frame, hdlc):
         if self.server and (self.args.hdlc or not self.args.raw):
@@ -1545,6 +1556,8 @@ class Bridge:
                 red = " | redundancy: recovered %d, lost %d" % (s["red_recovered"], s["red_lost"])
             if self.args.nfs:
                 red += " | nfs duplicates dropped %d" % s["nfs_dup"]
+                if getattr(self.link, "pend_max", None):
+                    red += " | queued %d B" % len(self.link.pend)
             if getattr(self.link, "pace", False):
                 red += " | paced: backlog %d, dropped %d" % (self.link.pend_bytes, self.link.pace_drops)
             if self.arq:
