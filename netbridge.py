@@ -97,11 +97,11 @@ NFS_GAP = 0.022         # plus, on a serial port, the time 8 bytes take on the w
 # an older image
 NFS_SERIAL_BAUDS = {115200: 117647, 19200: 19600}
 NFS_BEACON_GAP = 0.1
-# towards the console: an NFS frame identical to one delivered less than NFS_DEDUP seconds ago is
-# dropped. The game resends unacked frames every few hundred ms; over a slower path they pile up
-# in front of a console that drains its port only as fast as it processes frames, which delays the
-# ACKs further and brings more resends. One copy per window is all the console needs
-NFS_DEDUP = 0.25
+# towards the console: a frame already waiting, or written less than NFS_DEDUP seconds ago, is not
+# written again. The game resends an unacked frame after 400 ms; at ~300 bytes/s one delay is enough
+# for the resends to fill the queue and keep every later frame over 400 ms too, for good
+NFS_DEDUP = 0.35
+NFS_QUEUE = 1024        # bytes waiting for the console; beyond, the oldest frames go
 # serial auto mode: rates the games use (Doom/Duke/Rush/WipEout 117600 = 115200 or 117647 on the
 # PC side, Descent 38400, The Need for Speed 19200); after this many unrecognised bytes the bridge tries the next one
 BAUDS = (115200, 38400, 19200)     # NFS: 115200 (patched image), 19200 (older image)
@@ -325,13 +325,12 @@ class SerialLink:
         self.name = port
         self.baud = baud
 
-    def start_pace(self, chunk, gap, limit=4096):
+    def start_pace(self, chunk, gap):
         """Write chunk bytes every gap seconds from a thread of its own (the console's UART FIFO
         holds 8 bytes; a game that reads only 8 at a time would lose a longer burst)."""
         if getattr(self, "pend", None) is not None:
             return
         self.pend = bytearray()
-        self.pend_max = limit
         self.cv = threading.Condition()
         self.chunk, self.gap = chunk, gap
 
@@ -359,8 +358,8 @@ class SerialLink:
         if getattr(self, "pend", None) is not None:
             with self.cv:
                 self.pend += data
-                if len(self.pend) > self.pend_max:      # the console is not reading: keep the newest
-                    del self.pend[:len(self.pend) - self.pend_max]
+                if len(self.pend) > 4096:       # the console is not reading: keep the newest
+                    del self.pend[:len(self.pend) - 4096]
                 self.cv.notify()
             return
         self.ser.write(data)
@@ -603,6 +602,76 @@ class BaudTuner:
         self.good = self.bad = 0
 
 
+class NfsFeed:
+    """Queue towards an NFS console: 8 bytes every gap seconds (NFS_GAP), nothing wasted.
+
+    A resend replaces its copy still waiting (its ack number is newer), a new ACK replaces the one
+    waiting, and the fe padding after each frame is only written when nothing follows: the game
+    needs it to complete its 8-byte read, its parser takes frames back to back."""
+
+    def __init__(self, write, gap):
+        self.write, self.gap = write, gap
+        self.cv = threading.Condition()
+        self.q = collections.OrderedDict()      # key -> frame without padding
+        self.done = {}                          # key -> time written
+        self.bytes = self.dups = self.drops = 0
+        threading.Thread(target=self.run, daemon=True).start()
+
+    @staticmethod
+    def key(f):
+        if f[0] != 0xBD:
+            return ("beacon",) if f[0] in NFS_BEACONS else ("other", f)
+        if f[1] == 0x64:
+            return "data", f[2], f[6:12]        # not the ack number, which a resend updates
+        return ("ack",) if f[2] == 0xFF else ("nak", f[2])
+
+    def put(self, f):
+        if f[0] == 0xBD:
+            f = f[:NFS_LEN[f[1]]]
+        k, now = self.key(f), time.monotonic()
+        with self.cv:
+            old = self.q.get(k)
+            if old is not None:
+                self.bytes += len(f) - len(old)
+                self.q[k] = f                   # keeps its place
+                self.dups += k[0] == "data"
+                return
+            t = self.done.get(k if k[0] == "data" else f)
+            if t is not None and now - t < NFS_DEDUP and f[0] == 0xBD:
+                self.dups += 1
+                return
+            self.q[k] = f
+            self.bytes += len(f)
+            while self.bytes > NFS_QUEUE:
+                self.bytes -= len(self.q.popitem(last=False)[1])
+                self.drops += 1
+            self.cv.notify()
+
+    def nak(self, seq):
+        """The console asks for this frame: let its resend through at once."""
+        with self.cv:
+            for k in [k for k in self.done if k[0] == "data" and k[1] == seq]:
+                del self.done[k]
+
+    def run(self):
+        cur = b""
+        while True:
+            with self.cv:
+                while not self.q and not cur:
+                    self.cv.wait()
+                now = time.monotonic()
+                while len(cur) < 8 and self.q:
+                    k, f = self.q.popitem(last=False)
+                    self.bytes -= len(f)
+                    self.done[k if k[0] == "data" else f] = now
+                    cur += f
+                if len(self.done) > 512:
+                    self.done = {k: t for k, t in self.done.items() if now - t < NFS_DEDUP}
+            self.write(cur[:8].ljust(8, b"\xfe"))
+            cur = cur[8:]
+            time.sleep(self.gap)
+
+
 class LocalArq:
     """Repeat frames the console did not take, from here, instead of waiting for the other
     console to notice across the internet (a round trip and more, a visible stall in lockstep).
@@ -839,7 +908,8 @@ class Bridge:
         self.red_peer_hi = 0        # highest peer frame number delivered to the console
         self.stats.update(red_recovered=0, red_lost=0, red_dup=0)
         self.nfs_beacon, self.nfs_beacon_t = None, 0.0
-        self.nfs_sent = {}          # NFS frame -> time last written to the console (NFS_DEDUP)
+        self.nfs_feed = None        # NfsFeed, once the console is known to run NFS
+        self.nfs_sent = {}          # without it (sio1pb): NFS frame -> time last written (NFS_DEDUP)
         self.stats["nfs_dup"] = 0
         self.dump = open(args.dump, "a", buffering=1) if args.dump else None
         self.dump_lock = threading.Lock()
@@ -951,10 +1021,10 @@ class Bridge:
                     self.link.set_baud(real)
                     log("NFS: serial baud %d (the PS1's real rate for %d)" % (real, nominal))
             gap = NFS_GAP + 80.0 / self.link.baud       # 8 bytes, 10 bits each
-            self.link.start_pace(8, gap, 1024)
         else:
             gap = NFS_GAP
-            self.link.start_pace(8, gap)
+        if self.nfs_feed is None:
+            self.nfs_feed = NfsFeed(self.link.write, gap)
         log("NFS: writes to the console 8 bytes every %.0f ms" % (gap * 1000))
 
     def check_tag(self, frame, hdlc):
@@ -1161,6 +1231,8 @@ class Bridge:
                             continue
                         self.nfs_beacon, self.nfs_beacon_t = it[0], now
                         it = it[:1] * 8
+                    elif k == "f" and it[1] == 0x43 and it[2] != 0xFF and self.nfs_feed:
+                        self.nfs_feed.nak(it[2])
                     self.send_hdlc(it)
                     self.stats["ser_frames"] += 1
                     self.stats["types"][k] = self.stats["types"].get(k, 0) + 1
@@ -1280,6 +1352,13 @@ class Bridge:
             # before our console has talked (auto mode), raw data from the peer is hdlc:
             # auto never picks the plain raw tunnel
             for f in (self.recv_hdlc(body) if self.args.hdlc or not self.mode_known else [body]):
+                if self.nfs_feed:
+                    for _, it in nfs_items(f)[0]:
+                        self.nfs_feed.put(it)
+                    if self.dump:
+                        self.dump_line("<P", f)
+                    self.stats["ser_bytes_out"] += len(f)
+                    continue
                 if self.args.nfs and f[:1] == b"\xbd":
                     now = time.monotonic()
                     if now - self.nfs_sent.get(f, -1.0) < NFS_DEDUP:
@@ -1555,9 +1634,10 @@ class Bridge:
             if self.args.redundancy:
                 red = " | redundancy: recovered %d, lost %d" % (s["red_recovered"], s["red_lost"])
             if self.args.nfs:
-                red += " | nfs duplicates dropped %d" % s["nfs_dup"]
-                if getattr(self.link, "pend_max", None):
-                    red += " | queued %d B" % len(self.link.pend)
+                q = self.nfs_feed
+                red += " | nfs duplicates dropped %d" % (q.dups if q else s["nfs_dup"])
+                if q:
+                    red += " | queued %d B, dropped %d" % (q.bytes, q.drops)
             if getattr(self.link, "pace", False):
                 red += " | paced: backlog %d, dropped %d" % (self.link.pend_bytes, self.link.pace_drops)
             if self.arq:
