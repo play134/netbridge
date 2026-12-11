@@ -491,7 +491,7 @@ class MatchServer:
         self.send_match(second)
 
     def send_match(self, c):
-        # role is informative only: every game negotiates its own player 1/2
+        # most games negotiate their own player 1/2; Twisted Metal III takes it from this role
         self.send(c.ep, K_MATCH, struct.pack(">IB", c.peer.nonce, c.role))
 
     # ------------------------------------------------------------------ sockets

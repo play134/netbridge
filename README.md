@@ -13,6 +13,7 @@ Os jogos precisam da versão com patch, que troca o link original (que só funci
 | PSX Doom | [play134/PSXDOOM-RE](https://github.com/play134/PSXDOOM-RE/tree/netplay) | `doom` |
 | PSX Final Doom | [play134/PSXFINALDOOM-RE](https://github.com/play134/PSXFINALDOOM-RE/tree/netplay) | `finaldoom` |
 | Duke Nukem: Total Meltdown | [play134/PSXDUKE3D-NET](https://github.com/play134/PSXDUKE3D-NET) | `duke` / `duke-ds` |
+| Twisted Metal III | — | `twistedmetal3` |
 
 O bridge reconhece o jogo pelos próprios pacotes do console e entra na fila certa sozinho.
 
@@ -60,6 +61,8 @@ python netbridge.py --serial COM3 --udp-bind 0.0.0.0:5099
 python netbridge.py --serial COM3 --udp-bind 0.0.0.0:5099 --peer IP_DO_A:5099
 ```
 
+No Twisted Metal III, acrescente `--tm3-role 1` num lado e `--tm3-role 2` no outro: o jogo precisa saber qual console é o 1 e qual é o 2. Pelo servidor isso é automático.
+
 ## Rodar o seu próprio matchserver
 
 Só o servidor precisa de IP público e da porta aberta (UDP e, de preferência, TCP):
@@ -78,7 +81,7 @@ python3 matchserver.py --bind [::]:51134
 | Modo | Jogos | O que o bridge faz |
 |---|---|---|
 | framed | Doom, Final Doom | Entende os quadros `A5 5A tipo len payload crc16`; cada quadro válido vira um datagrama |
-| hdlc | Duke, WipEout XL, SF Rush | Quadros `7E … 7E` com CRC; um quadro por datagrama, com redundância (`--redundancy 2`): cada datagrama repete os 2 anteriores, e uma perda é recuperada pelo pacote seguinte |
+| hdlc | Duke, WipEout XL, SF Rush, Twisted Metal III | Quadros `7E … 7E` com CRC; um quadro por datagrama, com redundância (`--redundancy 2`): cada datagrama repete os 2 anteriores, e uma perda é recuperada pelo pacote seguinte |
 | descent | Descent | Pacotes terminados em `AA 00` com checksum Fletcher; um por datagrama, com redundância |
 | raw | link original sem patch | Túnel dos bytes e das linhas RTS/DTR, só para caminho curto e sem perda (`--raw --game NOME`) |
 
@@ -104,6 +107,7 @@ python run_test.py --delay 60 --jitter 30 --loss 10 --loops 3
 python run_test.py --server --delay 60 --loss 10 --dup 5             # pelo matchserver
 python run_test.py --server --transport udp,tcp                      # um UDP, outro TCP
 python test_matchserver.py                                           # regras e proteções do servidor
+python test_tm3_role.py                                              # papéis 1/2 do Twisted Metal III
 ```
 
 Outras ferramentas em `tools/`:

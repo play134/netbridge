@@ -49,6 +49,11 @@ link menu's 'a'/'b' beacons, condensed; queue key nfs.r/hdlc/1, --idle 300 for i
 screens; writes to the console 8 bytes at a time, unless sio1pb --credit 8 sits in front).
 Nothing is sent or queued before that. The original netcode (--raw) cannot be detected.
 
+Twisted Metal III (hdlc) also needs to be told which console is player 1 and which is 2: over a
+network both would elect themselves 2 and wait for each other forever. The bridge passes on the
+role the server gave in the pairing; without a server, use --tm3-role 1 on one side and 2 on the
+other. Its queue uses --idle 300 (loading screens).
+
 Redundancy (hdlc, --redundancy N, default 2): every datagram also carries the N previous link
 frames, so a lost datagram is recovered from the next one (~1 game frame later) instead of
 waiting for the console's own retransmission timeout. The receiving bridge delivers each frame
@@ -120,6 +125,12 @@ TUNE_FRAMES = 120
 # (its receive FIFO: a longer burst is lost if the game keeps interrupts off for 0.7 ms)
 ARQ_GAMES = ("thps",)
 ARQ_CHUNK, ARQ_GAP = 8, 0.002
+# Twisted Metal III: its patch (TM3-NET/patch/tm_link.c) takes the console's role from the bridge,
+# frame 'H' tag role(1/2) crc:2. Repeated while the console sends its line beacons, because the
+# game forgets it on a reboot
+TM3, TM3_TAG = "twistedmetal3", 9
+TM3_ROLE_GAP = 0.25
+DEFAULT_IDLE = 15
 MAX_SERVER_DG = 1400
 
 SOF = b"\xA5\x5A"
@@ -267,6 +278,15 @@ def crc16(data: bytes) -> int:
         for _ in range(8):
             crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
     return crc
+
+
+def hdlc_frame(body: bytes) -> bytes:
+    """The opposite of hdlc_unstuff, adding the CRC."""
+    c = crc16(body)
+    out = bytearray(b"\x7e")
+    for b in body + bytes((c >> 8, c & 0xFF)):
+        out += bytes((0x7D, b ^ 0x20)) if b in (0x7E, 0x7D) else bytes((b,))
+    return bytes(out + b"\x7e")
 
 
 class FrameParser:
@@ -826,6 +846,9 @@ class Bridge:
         self.arq = None             # LocalArq, once the console names a game in ARQ_GAMES
         self.args = args
         self.link = link
+        self.console_role = args.tm3_role   # 1 or 2 (Twisted Metal III); the server's MATCH sets it
+        self.role_sent = -1e9
+        self.role_warned = False
         self.mode_known = not args.auto     # auto: framed or hdlc, from the console's bytes
         self.sniff = bytearray()
         self.baud_bytes = 0
@@ -924,6 +947,9 @@ class Bridge:
             return
         old = self.game
         self.game = game
+        a = self.args
+        if a.idle_auto and not a.descent and not a.nfs:
+            a.idle = DESCENT_IDLE if game == TM3 else DEFAULT_IDLE
         if old is not None:
             log("console says game %s (was %s): changing queue" % (game, old))
             if self.matched:
@@ -1028,10 +1054,29 @@ class Bridge:
         log("NFS: writes to the console 8 bytes every %.0f ms" % (gap * 1000))
 
     def check_tag(self, frame, hdlc):
-        if self.server and (self.args.hdlc or not self.args.raw):
-            g = game_tag(frame, hdlc)
-            if g is not None:
-                self.set_game(g)
+        if not self.args.hdlc and self.args.raw:
+            return
+        g = game_tag(frame, hdlc)
+        if g is None:
+            return
+        if self.server:
+            self.set_game(g)
+        if g == TM3:
+            if self.console_role:
+                if time.monotonic() - self.role_sent > TM3_ROLE_GAP:
+                    with self.rx_lock:      # the network side writes to the console too
+                        self.send_role()
+            elif not self.server and not self.role_warned:
+                self.role_warned = True
+                log("WARNING: Twisted Metal III without --server needs --tm3-role 1 on one side "
+                    "and --tm3-role 2 on the other")
+
+    def send_role(self):
+        """Tell Twisted Metal III which console it is. Call with rx_lock held."""
+        role = self.console_role        # another thread may clear it when the peer leaves
+        if role:
+            self.role_sent = time.monotonic()
+            self.link.write(hdlc_frame(bytes((ord("H"), TM3_TAG, role))))
 
     def mode_name(self):
         if not self.mode_known:
@@ -1400,6 +1445,10 @@ class Bridge:
                 self.waiting = None
                 self.peer = self.server
                 self.matched = True
+                self.console_role = role + 1
+                if self.game == TM3:
+                    log("Twisted Metal III: this console is %d" % self.console_role)
+                    self.send_role()        # before any frame from the peer
         elif kind == K_UNMATCH:
             if self.matched:
                 log("peer left: back to the queue")
@@ -1408,6 +1457,7 @@ class Bridge:
 
     def unmatch(self):
         self.matched = False
+        self.console_role = None
         self.peer = None            # send() drops game data until the next MATCH
         if self.args.raw:
             self.link.control_out(3)
@@ -1706,8 +1756,8 @@ def main():
                     help="with --server: how to reach it (auto = UDP, TCP if UDP is unanswered)")
     ap.add_argument("--idle", type=float, default=None, metavar="SEC",
                     help="with --server: console silent this long = left the link screen (default "
-                         "15; Descent 300, its menus send nothing; NFS 300, its loading screens "
-                         "send nothing)")
+                         "15; Descent 300, its menus send nothing; NFS and Twisted Metal III 300, "
+                         "for their loading screens)")
     ap.add_argument("--server-timeout", type=float, default=8, metavar="SEC",
                     help="with --server: nothing from the server this long while paired = re-queue")
     ap.add_argument("--raw", action="store_true", help="raw byte tunnel + control lines (original netcode)")
@@ -1729,6 +1779,9 @@ def main():
                          "cable's own rate (PCSX-Redux SIO1 drops a frame written at once). auto = "
                          "with --tcp-connect, only once the emulator's frames name a game in "
                          "PACE_GAMES (thps); other games keep whole-frame writes")
+    ap.add_argument("--tm3-role", type=int, choices=(1, 2), default=None,
+                    help="Twisted Metal III without --server: 1 on one side, 2 on the other "
+                         "(with --server the pairing decides)")
     ap.add_argument("--no-local-arq", dest="local_arq", action="store_false",
                     help="THPS: do not repeat lost frames to the console from this bridge")
     ap.add_argument("--sim-console-loss", type=float, default=0, metavar="PCT",
@@ -1751,7 +1804,7 @@ def main():
         args.hdlc = True
     args.idle_auto = args.idle is None
     if args.idle is None:
-        args.idle = DESCENT_IDLE if args.descent or args.nfs else 15
+        args.idle = DESCENT_IDLE if args.descent or args.nfs else DEFAULT_IDLE
     if args.descent:
         args.hdlc = True
     if args.hdlc:
@@ -1773,6 +1826,8 @@ def main():
             if not re.fullmatch(r"[A-Za-z0-9_.-]{1,%d}" % longest, args.game):
                 ap.error("--game NAME: letters, digits, _ . -, up to %d" % longest)
             args.game = args.game.lower()
+        if args.tm3_role:
+            ap.error("--tm3-role is for direct connections; the server assigns the roles")
     elif args.game:
         ap.error("--game only makes sense with --server")
 
