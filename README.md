@@ -50,6 +50,15 @@ Em *Configuration → Emulation*, ligue **Enable SIO1 Server**, modo **Raw**, e 
 python netbridge.py --tcp-connect 127.0.0.1:6699 --server SERVIDOR:51134
 ```
 
+No Twisted Metal III, o envio ao emulador é cadenciado automaticamente:
+até 2 bytes por escrita, com intervalo programado de 0,25 ms.
+Esta é a cadência conservadora que recuperou a partida com PS1 real.
+Isso evita que a fila de recepção do PCSX-Redux descarte quadros completos
+e o jogo fique em `Waiting for other console`, mesmo com o servidor pareado.
+No Windows, a ponte solicita temporização de 1 ms para esse processo e a
+libera ao encerrar. Isso não altera o adaptador USB nem o disco do jogo.
+`--pace off` permite desativar essa entrega para diagnóstico.
+
 ## Ligação direta, sem servidor
 
 Um lado escuta e o outro aponta para ele (precisa de porta aberta ou de uma VPN como WireGuard/Tailscale):
@@ -108,6 +117,7 @@ python run_test.py --server --delay 60 --loss 10 --dup 5             # pelo matc
 python run_test.py --server --transport udp,tcp                      # um UDP, outro TCP
 python test_matchserver.py                                           # regras e proteções do servidor
 python test_tm3_role.py                                              # papéis 1/2 do Twisted Metal III
+python test_tm3_pace.py                                              # entrega TCP e temporização do TM3
 ```
 
 Outras ferramentas em `tools/`:

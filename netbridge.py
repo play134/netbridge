@@ -66,6 +66,7 @@ bridge sends, so latency can be tested on Windows without netem.
 Requires: Python 3.8+, pyserial (only for --serial).
 """
 import argparse
+import atexit
 import collections
 import heapq
 import select
@@ -113,7 +114,8 @@ BAUDS = (115200, 38400, 19200)     # NFS: 115200 (patched image), 19200 (older i
 BAUD_SWITCH_BYTES = 128
 # --pace auto: games whose driver loses frames PCSX-Redux's SIO1 delivers in one piece (THPS);
 # Duke and the others were tested with whole-frame writes and keep them
-PACE_GAMES = ("thps",)
+PACE_GAMES = ("thps", "thps2", "twistedmetal3")
+TM3_PACE_CHUNK, TM3_PACE_GAP = 2, 0.00025  # cadence validated with the real PS1
 # 117600 is 2% away from 115200: frames still get through, but long ones fail their CRC. Once the
 # link layer is known the bridge measures the CRC error rate at each of these rates and keeps the
 # better one. Only once, at the start: a switch in the middle of a match would lose a run of
@@ -123,7 +125,7 @@ TUNE_FRAMES = 120
 # games whose link layer (after DUKE-NET: 'D' seq data, 'A' next seq, 'B' boot id) the bridge helps
 # on the console's side, see LocalArq; on a serial port also the PS1's real rate and 8-byte steps
 # (its receive FIFO: a longer burst is lost if the game keeps interrupts off for 0.7 ms)
-ARQ_GAMES = ("thps",)
+ARQ_GAMES = ("thps", "thps2")
 ARQ_CHUNK, ARQ_GAP = 8, 0.002
 # Twisted Metal III: its patch (TM3-NET/patch/tm_link.c) takes the console's role from the bridge,
 # frame 'H' tag role(1/2) crc:2. Repeated while the console sends its line beacons, because the
@@ -143,7 +145,8 @@ TYPE_NAMES = {1: "HELLO", 2: "START", 3: "TICS", 4: "ABORT"}
 GAME_TAGS = {1: "doom", 2: "finaldoom", 3: "duke", 4: "duke-ds", 5: "wipeoutxl", 6: "sfrush",
              7: "descent",     # descent: named by its link layer itself (see aa_packets)
              8: "thps", 9: "twistedmetal3",
-             10: "nfs"}        # nfs: named by its link layer itself (see nfs_items)
+             10: "nfs",        # nfs: named by its link layer itself (see nfs_items)
+             11: "thps2"}      # THPS2-NET/patch/thps2_link.c (same link layer as thps)
 
 
 def hdlc_unstuff(frame: bytes) -> bytes:
@@ -393,6 +396,30 @@ class SerialLink:
         self.ser.dtr = bool(bits & 2)
 
 
+class WindowsTimer:
+    """A process-local 1ms request; every successful request is released once."""
+    def __init__(self, api=None, enabled=True):
+        self.api, self.active = api, False
+        if not enabled or (api is None and sys.platform != "win32"):
+            return
+        try:
+            if self.api is None:
+                import ctypes
+                self.api = ctypes.WinDLL("winmm")
+            self.active = self.api.timeBeginPeriod(1) == 0
+            if self.active:
+                atexit.register(self.close)
+            else:
+                log("TM3 timer: 1ms request failed; continuing")
+        except OSError as e:
+            log("TM3 timer: %s; continuing" % e)
+
+    def close(self):
+        if self.active:
+            self.active = False
+            self.api.timeEndPeriod(1)
+
+
 class TcpLink:
     """Serial side as a TCP stream (test harness, emulators)."""
 
@@ -411,6 +438,7 @@ class TcpLink:
         self.pace = pace
         self.pace_drops = 0
         self.pace_chunk, self.pace_gap = self.PACE_CHUNK, self.PACE_GAP
+        self.pace_min_gap = False
         self.pend_bytes = 0
         self.cv = None
         if pace is not False:       # None = decided later (auto), see Bridge.auto_pace
@@ -436,9 +464,10 @@ class TcpLink:
         self.cv = threading.Condition()
         threading.Thread(target=self._feeder, daemon=True).start()
 
-    def start_pace(self, chunk, gap):
+    def start_pace(self, chunk, gap, minimum_gap=False):
         """Pace from now on, chunk bytes every gap seconds (a game whose receive unit is known)."""
         self.pace_chunk, self.pace_gap = chunk, gap
+        self.pace_min_gap = minimum_gap
         if self.cv is None:
             self._start_feeder()
         self.pace = True
@@ -525,6 +554,11 @@ class TcpLink:
             d = cur[pos:pos + self.pace_chunk]
             pos += len(d)
             self._send(d)
+            if self.pace_min_gap:
+                # Never catch up with a second immediate burst after a late
+                # wake-up: two 8-byte writes can overflow Redux's RX queue.
+                time.sleep(self.pace_gap)
+                continue
             nxt += self.pace_gap
             dt = nxt - time.perf_counter()
             if dt > 0:
@@ -849,6 +883,9 @@ class Bridge:
         self.console_role = args.tm3_role   # 1 or 2 (Twisted Metal III); the server's MATCH sets it
         self.role_sent = -1e9
         self.role_warned = False
+        self.tm3_timer = None
+        self.tm3_timer_allowed = True
+        self.tm3_paced = False
         self.mode_known = not args.auto     # auto: framed or hdlc, from the console's bytes
         self.sniff = bytearray()
         self.baud_bytes = 0
@@ -1059,9 +1096,24 @@ class Bridge:
         g = game_tag(frame, hdlc)
         if g is None:
             return
+        if g != TM3 and self.tm3_timer is not None:
+            self.tm3_timer.close()
+            self.tm3_timer = None
+            if self.tm3_paced:
+                self.link.start_pace(self.link.PACE_CHUNK, self.link.PACE_GAP)
+                self.link.pace = self.args.pace == "on" or (self.args.pace == "auto" and g in PACE_GAMES)
+                self.tm3_paced = False
         if self.server:
             self.set_game(g)
         if g == TM3:
+            if self.tm3_timer is None:
+                self.tm3_timer = WindowsTimer(enabled=self.tm3_timer_allowed)
+                log("Twisted Metal III: process timer1ms=%s" % self.tm3_timer.active)
+            if isinstance(self.link, TcpLink) and self.link.pace and not self.tm3_paced:
+                self.link.start_pace(TM3_PACE_CHUNK, TM3_PACE_GAP)
+                self.tm3_paced = True
+                log("Twisted Metal III: emulator writes %d bytes / %.2fms, timer1ms=%s"
+                    % (TM3_PACE_CHUNK, TM3_PACE_GAP * 1000, self.tm3_timer.active))
             if self.console_role:
                 if time.monotonic() - self.role_sent > TM3_ROLE_GAP:
                     with self.rx_lock:      # the network side writes to the console too
@@ -1721,6 +1773,9 @@ class Bridge:
             if self.server:
                 self.server_control(K_LEAVE)
             self.running = False
+        finally:
+            if self.tm3_timer is not None:
+                self.tm3_timer.close()
 
 
 def log(msg):
@@ -1778,7 +1833,7 @@ def main():
                     help="TCP console side: write to it a couple of bytes at a time, below the "
                          "cable's own rate (PCSX-Redux SIO1 drops a frame written at once). auto = "
                          "with --tcp-connect, only once the emulator's frames name a game in "
-                         "PACE_GAMES (thps); other games keep whole-frame writes")
+                         "PACE_GAMES (thps, thps2, twistedmetal3); other games keep whole-frame writes")
     ap.add_argument("--tm3-role", type=int, choices=(1, 2), default=None,
                     help="Twisted Metal III without --server: 1 on one side, 2 on the other "
                          "(with --server the pairing decides)")

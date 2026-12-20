@@ -5,6 +5,7 @@
 #include <windows.h>
 typedef SOCKET sock_t;
 #else
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <sys/socket.h>
 #include <netinet/in.h>

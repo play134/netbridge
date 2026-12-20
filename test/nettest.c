@@ -1,3 +1,6 @@
+#ifndef _WIN32
+#define _DEFAULT_SOURCE   /* usleep, com -std=c99 no Linux */
+#endif
 /*
  * nettest.c - end-to-end test of psxnet.c through netbridge.py.
  *
