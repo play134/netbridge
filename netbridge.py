@@ -114,7 +114,7 @@ BAUDS = (115200, 38400, 19200)     # NFS: 115200 (patched image), 19200 (older i
 BAUD_SWITCH_BYTES = 128
 # --pace auto: games whose driver loses frames PCSX-Redux's SIO1 delivers in one piece (THPS);
 # Duke and the others were tested with whole-frame writes and keep them
-PACE_GAMES = ("thps", "thps2", "thps3", "thps4", "twistedmetal3")
+PACE_GAMES = ("thps", "thps2", "thps3", "thps4", "gt2", "twistedmetal3")
 TM3_PACE_CHUNK, TM3_PACE_GAP = 2, 0.00025  # cadence validated with the real PS1
 # 117600 is 2% away from 115200: frames still get through, but long ones fail their CRC. Once the
 # link layer is known the bridge measures the CRC error rate at each of these rates and keeps the
@@ -125,7 +125,7 @@ TUNE_FRAMES = 120
 # games whose link layer (after DUKE-NET: 'D' seq data, 'A' next seq, 'B' boot id) the bridge helps
 # on the console's side, see LocalArq; on a serial port also the PS1's real rate and 8-byte steps
 # (its receive FIFO: a longer burst is lost if the game keeps interrupts off for 0.7 ms)
-ARQ_GAMES = ("thps", "thps2", "thps3", "thps4")
+ARQ_GAMES = ("thps", "thps2", "thps3", "thps4", "gt2")
 ARQ_CHUNK, ARQ_GAP = 8, 0.002
 # Twisted Metal III: its patch (TM3-NET/patch/tm_link.c) takes the console's role from the bridge,
 # frame 'H' tag role(1/2) crc:2. Repeated while the console sends its line beacons, because the
@@ -148,7 +148,8 @@ GAME_TAGS = {1: "doom", 2: "finaldoom", 3: "duke", 4: "duke-ds", 5: "wipeoutxl",
              10: "nfs",        # nfs: named by its link layer itself (see nfs_items)
              11: "thps2",      # THPS2-NET/patch/thps2_link.c (same link layer as thps)
              12: "thps3",      # THPS3-NET/patch/thps3_link.c (same link layer as thps)
-             13: "thps4"}      # THPS4-NET/patch/thps4_link.c (same link layer as thps)
+             13: "thps4",       # THPS4-NET/patch/thps4_link.c (same link layer as thps)
+             14: "gt2"}        # GT2-NET/patch/gt2_link.c (same link layer as thps)
 
 
 def hdlc_unstuff(frame: bytes) -> bytes:
